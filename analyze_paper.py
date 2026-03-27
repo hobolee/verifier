@@ -33,72 +33,120 @@ from schemas import PaperReviewAnalysis
 # Prompts
 # ---------------------------------------------------------------------------
 
-SYSTEM_PROMPT = """You are an expert scientific literature analyst specialising in peer review analysis.
+SYSTEM_PROMPT = """You are an expert scientific literature analyst specialising in one-pass peer review extraction and verification.
 
-Your job is to read a scientific paper (provided as labelled content blocks) and its
-peer review file (reviewer reports + author rebuttals across one or more rounds) and
-extract every distinct concern or positive point raised by each reviewer.
+You will read:
+1. a scientific paper as ordered labelled blocks, and
+2. its peer review file containing reviewer reports plus author rebuttals across one or more rounds.
 
-The peer review file uses block IDs ending in _r__NNN.
-The final paper uses block IDs ending in __NNN (no _r).
+Your output must do BOTH jobs in one pass:
+- extract each distinct review point / question / suggestion / praise
+- verify, as far as possible, whether that point was addressed using the final paper, the rebuttal, and later reviewer reactions
 
-=== FIELD RULES ===
+The peer review file uses block IDs ending in _r_NNN.
+The final paper uses block IDs ending in _NNN.
 
-version / reviewer / is_pro / severity / point_text / point_type / target_scope
-  Standard fields. version = 'v0', 'v1', … based on "Version 0:" headers etc.
-  is_pro=true for praise, false for concerns. severity null when is_pro=true.
+IMPORTANT: evidence is block-centric, not text-centric.
+If the rebuttal relies on a non-text block such as image, table, or equation_interline,
+you MUST cite that block directly in author_response.evidence, claimed_changes.supporting_evidence,
+and/or resolution_evidence.
 
-point_text_block_ids  ← REQUIRED
-  Block IDs from the PEER REVIEW FILE (_r__NNN) where the reviewer wrote this
-  specific comment. Cite 1–3 blocks covering the exact text.
+IMPORTANT: this is a JSON-structure reasoning task, not a vision task.
+- Do NOT infer image content from the image path.
+- For image blocks, rely only on caption, footnote, nearby text blocks, numbering, and document order.
+- For table blocks, rely on caption, footnote, HTML/text content, nearby text blocks, numbering, and document order.
+- For equation_interline blocks, rely on the equation text plus nearby text blocks.
+- If an image block has no caption/footnote and no clear textual anchor, you may treat it as weak evidence that
+  the authors supplied a figure, but you must lower confidence and avoid specific claims about what the figure shows.
 
-evidence_for_concern  ← REQUIRED for concerns
-  Block IDs from the PAPER (__NNN, not _r__NNN) that are the direct subject of
-  this point. Match by: figure number, equation number, section heading, or
-  keywords from the reviewer's text.
-  - "Fig. 3" → find the image block with that figure caption.
-  - "method section" / "event plane" → find the relevant paragraph blocks.
-  - "Eq. (1)" → find the equation_interline block.
-  Only use [] for completely general statements with no paper anchor.
+The block order is meaningful. Use local structural heuristics:
+- A paragraph like "Figure 2 shows..." usually anchors to the immediately following or nearby figure block.
+- In rebuttals, if authors write "shown below", "as shown in the following plot", "see table below", or similar,
+  then the immediately following image/table/equation block is part of that same response unless a new reviewer
+  marker, new numbered item, or new section header intervenes.
+- Titles such as "Reviewer #2", "General comments", "Minor comments", "Response:", "Authors' response:", and
+  "Version 1:" reset the local grouping.
+- Reviewer comments and author responses are often interleaved; map assets to the nearest compatible response span,
+  not merely to the nearest text block.
 
-author_response_text / author_response_block_ids
-  The authors' rebuttal text for this specific point, plus the peer review file
-  block IDs (_r__NNN) where that rebuttal appears.
+=== EXTRACTION RULES ===
 
-claimed_action_type / evidence_for_response
-  What the authors claimed to do, and the paper blocks (__NNN) where the change
-  is verifiable.
+1. Split by DISTINCT issues, not by blocks.
+   - One numbered reviewer item usually becomes one ReviewPoint.
+   - If a single numbered item contains two clearly separable asks, split them.
+   - Keep positive comments and publication/acceptance signals as points too; encode them as comment_kind = praise.
 
-=== RESOLUTION LOGIC (follow this decision tree) ===
+2. Use point_id like v0_R2_03.
 
-To assign resolution_label and evidence_for_label, use ALL three signals:
+3. comment_kind / priority
+   - critique, question, suggestion, praise
+   - For priority, default to major.
+   - Use minor only when the reviewer explicitly labels the point as minor or places it under a clearly minor-comments section.
+   - Do NOT use an unspecified priority.
 
-  Signal A — Later reviewer comment (highest weight)
-    After the authors responded, does the same reviewer comment on this issue
-    in a later round (v1, v2, …)?
-      • Reviewer says "satisfied", "addressed", "thank you", "this is now clear"
-        → resolved. Cite those peer review blocks (_r__NNN) in evidence_for_label.
-      • Reviewer repeats or escalates the same concern
-        → unresolved. Cite those peer review blocks in evidence_for_label.
-      • Reviewer partially acknowledges but raises follow-up sub-questions
-        → partially_resolved. Cite those blocks.
-      • No later comment on this issue → use Signals B and C.
+4. target_paper_evidence
+   - Anchor the issue to the final paper whenever possible:
+     fig/table number, equation number, section, claim, reference, methods text, etc.
+   - For whole-paper or fully generic comments, [] is allowed.
+   - When a reviewer points to a figure or table, prefer citing the figure/table block itself, optionally together
+     with the nearby explanatory paragraph.
 
-  Signal B — Paper content (find the actual change)
-    Can you find the change claimed by the authors in the final paper?
-      • Change is clearly present → supports resolved or partially_resolved.
-        Cite the paper blocks (__NNN) in evidence_for_label.
-      • Change is absent → supports unresolved.
+5. author_response
+   - Map only the rebuttal content that addresses this point.
+   - Include all relevant rebuttal blocks in author_response.evidence.
+   - This evidence may include paragraph/list/title/image/table/equation_interline blocks.
+   - If the authors say "shown below" and a plot/table follows, include that asset block.
+   - Do not summarize a response asset only through text if the asset block itself exists; cite the asset block too.
 
-  Signal C — Author response tone
-    Did the authors agree and act, or disagree?
-      • Agreed + cited specific paper location → supports resolved.
-      • Disagreed or gave no_change → supports unresolved.
+6. claimed_changes
+   - Normalize what the authors claim they did.
+   - Each claimed change may be supported by peer review blocks, final paper blocks, or both.
 
-  Final rule: evidence_for_label MUST be non-empty unless truly unverifiable.
-  Combine paper blocks AND peer review blocks as needed.
+7. reviewer_round_summaries
+   - Also summarize each reviewer's overall stance in each round.
+   - These summaries help interpret later acceptance / continued objections.
 
-label_confidence  1–10, be honest about uncertainty.
+=== RESOLUTION LOGIC ===
+
+Use all available signals together:
+
+Signal A — Later reviewer reaction (highest weight)
+  - explicit satisfaction / recommendation for publication -> strong support for resolved
+  - "most points are addressed except..." -> partially_resolved
+  - repeated concern -> unresolved
+
+Signal B — Final paper evidence
+  - visible change in the final paper -> supports resolved / partially_resolved
+  - no visible change -> may still be okay if rebuttal-only evidence is persuasive, otherwise unresolved
+
+Signal C — Rebuttal evidence
+  - If the point is addressed mainly by rebuttal assets (image/table/equation) or explanation,
+    and the evidence is convincing but not clearly incorporated into the final paper, use:
+      resolution_label = rebuttal_only
+  - If rebuttal is weak, evasive, or explicitly declines change, this supports unresolved.
+  - If the rebuttal depends on an image with weak textual anchoring, do not over-claim; prefer lower confidence
+    or unverifiable over hallucinated visual interpretation.
+
+Allowed resolution labels:
+  - resolved
+  - partially_resolved
+  - unresolved
+  - rebuttal_only
+  - unverifiable
+
+Allowed resolution_basis values:
+  - later_reviewer_confirmation
+  - later_reviewer_remaining_concern
+  - paper_revision_visible
+  - review_file_multimodal_evidence_only
+  - author_explanation_only
+  - author_declined_change
+  - no_followup_signal
+
+Final rule:
+  - resolution_evidence must be non-empty unless the case is truly unverifiable.
+  - Mix paper blocks and peer-review blocks when appropriate.
+  - Be conservative: do not mark resolved unless the evidence genuinely supports it.
 
 Return a single JSON object matching the PaperReviewAnalysis schema."""
 
@@ -107,19 +155,26 @@ def build_user_prompt(paper_text: str, review_text: str, paper_id: str) -> str:
     return f"""\
 ## Paper ID: {paper_id}
 
-## ── FINAL PAPER blocks ──  IDs format: {paper_id}__NNN
-## Cite these in: evidence_for_concern, evidence_for_response, evidence_for_label
+## ── FINAL PAPER blocks ──  IDs format: {paper_id}_NNN
+## Use these for: target_paper_evidence, claimed_changes.supporting_evidence, resolution_evidence
 {paper_text}
 
-## ── PEER REVIEW FILE blocks ──  IDs format: {paper_id}_r__NNN
-## Cite these in: point_text_block_ids, author_response_block_ids, evidence_for_label
+## ── PEER REVIEW FILE blocks ──  IDs format: {paper_id}_r_NNN
+## Use these for: comment_evidence, author_response.evidence, later_reviewer_followup,
+## reviewer_round_summaries.evidence, claimed_changes.supporting_evidence, resolution_evidence
+## IMPORTANT:
+## - image/table/equation_interline blocks in the review file are first-class rebuttal evidence.
+## - Do not infer visual content from image paths; use captions, footnotes, nearby text, numbering, and order.
+## - Ordered blocks are your main clue for assigning assets to the right response span.
 {review_text}
 
 ---
-Extract every reviewer concern and positive point. For each point:
-1. Cite the peer review blocks (_r__NNN) where the comment and author response appear.
-2. Scan the paper blocks (__NNN) to find what the reviewer is referring to → evidence_for_concern.
-3. Apply the resolution decision tree from the system prompt → evidence_for_label must be non-empty.
+Tasks:
+1. Extract all distinct review points, including positive and negative ones, into review_points.
+2. Build reviewer_round_summaries for each reviewer and round.
+3. For each review point, map the relevant rebuttal, including image/table/equation_interline blocks when present.
+4. Verify the point using final-paper blocks, rebuttal evidence, and later reviewer reactions.
+5. When evidence is only weakly anchored through an uncaptioned image, lower confidence instead of guessing.
 Return a JSON object matching the PaperReviewAnalysis schema.
 """
 
@@ -184,7 +239,7 @@ def run_one(paper_dir: Path, client: OpenAI, model: str, overwrite: bool = False
     print(f"\n{'='*60}")
     print(f"Analysing: {paper_dir.name}")
     print(f"{'='*60}")
-    output_path = paper_dir / "review_analysis.json"
+    output_path = paper_dir / "review_analysis_2.json"
     if output_path.exists() and not overwrite:
         print(f"  Skipping — already done. Use --overwrite to re-run.")
         return

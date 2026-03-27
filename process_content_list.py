@@ -1,8 +1,8 @@
 """
 Process content_list_v2.json files:
   - Flatten nested content structures into simple strings (or dicts for image/table)
-  - Add a hybrid id to each block: "{doc_id}__{zero_padded_index}"
-    e.g. "s41467-025-56200-6__0003"
+  - Add a hybrid id to each block: "{doc_id}_{zero_padded_index}"
+    e.g. "s41467-025-56200-6_0003"
     - doc_id   = parent directory name  → unique across documents
     - index    = zero-padded sequential counter → preserves reading order, stays short
 """

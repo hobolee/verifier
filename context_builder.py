@@ -5,16 +5,18 @@ Each block is rendered as a single line:
   [<id>] (<type>) <text>
 
 Noise blocks (page headers/footers/numbers) are skipped.
-Image/table blocks include their caption and a truncated HTML snippet.
+Image/table blocks remain first-class evidence objects by preserving their block type,
+caption/footnote metadata, and a compact representation of table HTML.
 """
 import json
+import re
 from pathlib import Path
 
 # Block types that carry no useful semantic content for the LLM
 _NOISE_TYPES = {"page_header", "page_footer", "page_number"}
 
 # Maximum characters to include from raw table HTML (avoid token explosion)
-_HTML_TRUNCATE = 400
+_HTML_TRUNCATE = 800
 
 
 def _render_block(block: dict) -> str:
@@ -37,7 +39,8 @@ def _render_block(block: dict) -> str:
         if src := content.get("image_source", ""):
             parts.append(f"[image: {src}]")
         if html := content.get("html", ""):
-            truncated = html[:_HTML_TRUNCATE] + ("…" if len(html) > _HTML_TRUNCATE else "")
+            compact_html = re.sub(r"\s+", " ", html).strip()
+            truncated = compact_html[:_HTML_TRUNCATE] + ("…" if len(compact_html) > _HTML_TRUNCATE else "")
             parts.append(f"[table html: {truncated}]")
         text = " ".join(parts)
     else:
@@ -61,7 +64,8 @@ def load_as_text(path: Path) -> tuple[str, list[str]]:
     lines: list[str] = []
     block_ids: list[str] = []
 
-    for page in pages:
+    for page_idx, page in enumerate(pages, start=1):
+        lines.append(f"[[PAGE {page_idx}]]")
         for block in page:
             block_ids.append(block.get("id", ""))
             line = _render_block(block)
