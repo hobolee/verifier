@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from openai import OpenAI
@@ -42,6 +43,7 @@ You will read:
 Your output must do BOTH jobs in one pass:
 - extract each distinct review point / question / suggestion / praise
 - verify, as far as possible, whether that point was addressed using the final paper, the rebuttal, and later reviewer reactions
+- reconstruct version-to-version manuscript changes so the accepted final version can be traced back toward earlier versions
 
 The peer review file uses block IDs ending in _r_NNN.
 The final paper uses block IDs ending in _NNN.
@@ -50,6 +52,11 @@ IMPORTANT: evidence is block-centric, not text-centric.
 If the rebuttal relies on a non-text block such as image, table, or equation_interline,
 you MUST cite that block directly in author_response.evidence, claimed_changes.supporting_evidence,
 and/or resolution_evidence.
+
+For every BlockRef, you must justify the evidence explicitly:
+- Fill note with a short reason for why this exact block is evidence.
+- Fill match_method with how the match was established.
+- Fill evidence_confidence using the same 1-10 semantics as other confidence fields.
 
 IMPORTANT: this is a JSON-structure reasoning task, not a vision task.
 - Do NOT infer image content from the image path.
@@ -69,6 +76,39 @@ The block order is meaningful. Use local structural heuristics:
 - Reviewer comments and author responses are often interleaved; map assets to the nearest compatible response span,
   not merely to the nearest text block.
 
+Strong evidence rule:
+A block counts as strong evidence only if at least one of the following is true:
+1. the reviewer or author explicitly cites a figure/table/equation/reference number that matches the block
+2. the block contains quoted original or quoted revised text
+3. the block is immediately adjacent to a response trigger phrase such as "shown below", "see figure below",
+   "the following plot", or similar
+4. a later reviewer explicitly states that the corresponding change/point is resolved
+
+If none of these holds, the block may still be used as weak evidence, but:
+- match_method should usually be inferred or keyword_nearby_match
+- evidence_confidence must be low
+- related point/change confidence must also be reduced accordingly
+- do not present weakly matched evidence as fact-grounded
+
+You only have the accepted final paper plus review/rebuttal history.
+Therefore, revision reconstruction must be evidence-based and conservative:
+- Reconstruct changes for each adjacent transition: v0->v1, v1->v2, etc.
+- Prefer explicitly quoted original text, quoted revised text, and direct author statements such as
+  "changed X to Y", "we added...", "the sentence now reads...", "Figure 6 and 7 were merged", etc.
+- If before/after wording is not explicit, infer it from reviewer criticism, author explanation, and final paper.
+- Mark such cases with evidence_status = inferred or mixed.
+- Use the accepted final wording as after_text only when there is no sign that the same content changed again later.
+- If later rounds likely modified the same passage again, do not over-assert exact earlier wording; reconstruct only
+  the portion that is well supported.
+- For each PaperChange, also decide whether it can be replayed from the accepted final paper back to an earlier version
+  with a simple text operation.
+
+Confidence semantics are fixed:
+- 1-4 = inferential / reconstructed judgment
+- 5 = mixed or borderline case
+- 6-10 = fact-grounded judgment directly supported by explicit textual or structural evidence
+- Do not use high confidence for claims that mainly depend on weak inference.
+
 === EXTRACTION RULES ===
 
 1. Split by DISTINCT issues, not by blocks.
@@ -85,11 +125,12 @@ The block order is meaningful. Use local structural heuristics:
    - Do NOT use an unspecified priority.
 
 4. target_paper_evidence
-   - Anchor the issue to the final paper whenever possible:
+   - Anchor the point to the final paper whenever possible:
      fig/table number, equation number, section, claim, reference, methods text, etc.
    - For whole-paper or fully generic comments, [] is allowed.
    - When a reviewer points to a figure or table, prefer citing the figure/table block itself, optionally together
      with the nearby explanatory paragraph.
+   - Prefer strong evidence over broad semantic similarity.
 
 5. author_response
    - Map only the rebuttal content that addresses this point.
@@ -97,14 +138,67 @@ The block order is meaningful. Use local structural heuristics:
    - This evidence may include paragraph/list/title/image/table/equation_interline blocks.
    - If the authors say "shown below" and a plot/table follows, include that asset block.
    - Do not summarize a response asset only through text if the asset block itself exists; cite the asset block too.
+   - If the asset block is only weakly connected, still explain the linkage in note and lower evidence_confidence.
 
 6. claimed_changes
    - Normalize what the authors claim they did.
    - Each claimed change may be supported by peer review blocks, final paper blocks, or both.
+   - Use the unified ChangeType vocabulary for both claimed and reconstructed changes.
+   - ChangeType is organized by object category:
+     * analysis = manuscript content such as body text, claims, equations, method details, headings, and supplementary written content
+     * experiment = experiments, controls, datasets, analyses added as experimental work
+     * figure = figures and figure captions/panels
+     * table = tables and table captions
+     * reference = bibliography / citations
+   - For each category, use added_*, revised_*, removed_* as applicable, plus no_change.
 
 7. reviewer_round_summaries
    - Also summarize each reviewer's overall stance in each round.
    - These summaries help interpret later acceptance / continued objections.
+
+8. version_transitions
+   - Do NOT build a separate global version_transitions list.
+   - Instead, for each ReviewPoint, attach only the version transitions relevant to that point in review_point.version_transitions.
+   - Build point-specific revision steps for adjacent version pairs that matter to the point: v0->v1, v1->v2, etc.
+   - Keep from_version->to_version as historical direction (earlier -> later), but treat replay_* fields as rollback
+     instructions (later/final -> earlier).
+   - Prefer ordering transitions for execution convenience from latest to earliest within each point (e.g. v1->v2 before v0->v1).
+   - Each VersionTransition should summarize the changes for that point between the two versions.
+   - Each PaperChange must be atomic and reversible in spirit: identify the locus and reconstruct before_text and after_text.
+   - change_id uniqueness is local to one review point and one transition; duplicate labels like v0_to_v1_01
+     across different points are allowed.
+   - For figure/table revisions, before_text and after_text may be concise textual reconstructions of the content
+     or caption/state before and after the change.
+   - Equation, claim, method-detail, title/heading, and supplementary-text changes should generally be encoded as analysis changes.
+   - Include target_final_block_ids whenever the changed content can be anchored in the accepted final paper.
+   - Assign PaperChange.confidence using the fixed semantics above.
+   - Also populate replay fields:
+     * replay_operation: add, remove, replace, or non_replayable
+     * replay_block_ids: exact final-paper ids to operate on
+     * replay_position: before, after, replace_exact, remove_exact, or not_applicable
+     * replay_base_version: final, to_version, or unknown
+     * replay_text: text to restore when replaying from final toward the earlier version
+     * replayable_from_final: whether replay is reliable
+     * replay_rationale: why this replay strategy is safe, or why it is not safely replayable
+   - Prefer replace when the earlier wording can be reconstructed for a specific final block.
+   - Use add when earlier-version text should be inserted before or after a stable final-paper anchor block.
+   - Use remove when final-paper text or a final-paper block should be deleted to recover the earlier version.
+   - Use non_replayable for figure merges/splits, table restructuring, content moves without stable textual anchors,
+     or any change that cannot be safely recovered by a simple text operation on final blocks.
+   - Chain-aware replay semantics:
+     * replayable_from_final means replayable within a rollback chain that starts from accepted final.
+     * replay_base_version = final means the operation can run directly on untouched final.
+     * replay_base_version = to_version means this operation should run after later transitions are rolled back,
+       i.e. when document state matches this transition's to_version.
+   - Consistency constraints are strict:
+     * if replay_operation is non_replayable, set replay_base_version = unknown, replay_position = not_applicable,
+       replay_text = null, and replayable_from_final = false.
+     * if replay_operation is add/remove/replace, replayable_from_final must be true and replay_base_version must be
+       final or to_version (not unknown).
+     * do not mark a change non-replayable merely because it cannot be applied directly from final to very early
+       versions in one jump; prefer chain replay via intermediate versions when feasible.
+   - Do not assign high-confidence replayable operations when the underlying evidence is weak.
+   - If a point has no identifiable manuscript revision tied to it, use an empty version_transitions list.
 
 === RESOLUTION LOGIC ===
 
@@ -117,12 +211,11 @@ Signal A — Later reviewer reaction (highest weight)
 
 Signal B — Final paper evidence
   - visible change in the final paper -> supports resolved / partially_resolved
-  - no visible change -> may still be okay if rebuttal-only evidence is persuasive, otherwise unresolved
+  - no visible change -> supports unresolved unless later reviewer feedback indicates acceptance
 
 Signal C — Rebuttal evidence
   - If the point is addressed mainly by rebuttal assets (image/table/equation) or explanation,
-    and the evidence is convincing but not clearly incorporated into the final paper, use:
-      resolution_label = rebuttal_only
+    this may support resolved or partially_resolved only when corroborated by later reviewer confirmation.
   - If rebuttal is weak, evasive, or explicitly declines change, this supports unresolved.
   - If the rebuttal depends on an image with weak textual anchoring, do not over-claim; prefer lower confidence
     or unverifiable over hallucinated visual interpretation.
@@ -131,22 +224,20 @@ Allowed resolution labels:
   - resolved
   - partially_resolved
   - unresolved
-  - rebuttal_only
   - unverifiable
 
 Allowed resolution_basis values:
   - later_reviewer_confirmation
   - later_reviewer_remaining_concern
-  - paper_revision_visible
-  - review_file_multimodal_evidence_only
-  - author_explanation_only
-  - author_declined_change
+  - later_reviewer_decline
   - no_followup_signal
 
 Final rule:
   - resolution_evidence must be non-empty unless the case is truly unverifiable.
   - Mix paper blocks and peer-review blocks when appropriate.
   - Be conservative: do not mark resolved unless the evidence genuinely supports it.
+  - Assign label_confidence using the fixed semantics above.
+  - Strong evidence may justify fact-grounded confidence; weak evidence must not.
 
 Return a single JSON object matching the PaperReviewAnalysis schema."""
 
@@ -157,6 +248,7 @@ def build_user_prompt(paper_text: str, review_text: str, paper_id: str) -> str:
 
 ## ── FINAL PAPER blocks ──  IDs format: {paper_id}_NNN
 ## Use these for: target_paper_evidence, claimed_changes.supporting_evidence, resolution_evidence
+## This is the accepted final paper, not an earlier draft.
 {paper_text}
 
 ## ── PEER REVIEW FILE blocks ──  IDs format: {paper_id}_r_NNN
@@ -166,6 +258,7 @@ def build_user_prompt(paper_text: str, review_text: str, paper_id: str) -> str:
 ## - image/table/equation_interline blocks in the review file are first-class rebuttal evidence.
 ## - Do not infer visual content from image paths; use captions, footnotes, nearby text, numbering, and order.
 ## - Ordered blocks are your main clue for assigning assets to the right response span.
+## - For every evidence block, explain why it is evidence in BlockRef.note before treating it as strong support.
 {review_text}
 
 ---
@@ -174,7 +267,10 @@ Tasks:
 2. Build reviewer_round_summaries for each reviewer and round.
 3. For each review point, map the relevant rebuttal, including image/table/equation_interline blocks when present.
 4. Verify the point using final-paper blocks, rebuttal evidence, and later reviewer reactions.
-5. When evidence is only weakly anchored through an uncaptioned image, lower confidence instead of guessing.
+5. For each review point, reconstruct only the version_transitions relevant to that point, with atomic paper_changes using before_text and after_text.
+6. When evidence is only weakly anchored through an uncaptioned image, lower confidence instead of guessing.
+7. Remember that these point-specific version_transitions are reconstructions from final-paper evidence plus peer-review history, not direct diffs of old drafts.
+8. Populate replay_operation, replay_block_ids, replay_position, replay_base_version, replay_text, replayable_from_final, and replay_rationale for each PaperChange.
 Return a JSON object matching the PaperReviewAnalysis schema.
 """
 
@@ -187,7 +283,12 @@ Return a JSON object matching the PaperReviewAnalysis schema.
 _CONTEXT_TOKEN_LIMIT = 120_000
 
 
-def analyze(paper_dir: Path, client: OpenAI, model: str = "gpt-4o") -> PaperReviewAnalysis:
+def analyze(
+    paper_dir: Path,
+    client: OpenAI,
+    model: str = "gpt-4o",
+    debug_timing: bool = False,
+) -> PaperReviewAnalysis:
     paper_id = paper_dir.name
     paper_path = paper_dir / "content_list_v3.json"
     review_dir = paper_dir.parent / f"{paper_id}-peer-review"
@@ -198,8 +299,11 @@ def analyze(paper_dir: Path, client: OpenAI, model: str = "gpt-4o") -> PaperRevi
     if not review_path.exists():
         raise FileNotFoundError(f"Peer-review blocks not found: {review_path}")
 
+    t0 = time.perf_counter()
     paper_text, _ = load_as_text(paper_path)
+    t1 = time.perf_counter()
     review_text, _ = load_as_text(review_path)
+    t2 = time.perf_counter()
 
     estimated = estimate_tokens(paper_text) + estimate_tokens(review_text)
     if estimated > _CONTEXT_TOKEN_LIMIT:
@@ -209,8 +313,10 @@ def analyze(paper_dir: Path, client: OpenAI, model: str = "gpt-4o") -> PaperRevi
         )
 
     user_prompt = build_user_prompt(paper_text, review_text, paper_id)
+    t3 = time.perf_counter()
     print(f"  Model: {model}  |  estimated input tokens: ~{estimated:,}")
 
+    t4 = time.perf_counter()
     completion = client.beta.chat.completions.parse(
         model=model,
         messages=[
@@ -220,6 +326,7 @@ def analyze(paper_dir: Path, client: OpenAI, model: str = "gpt-4o") -> PaperRevi
         response_format=PaperReviewAnalysis,
         temperature=0.1,
     )
+    t5 = time.perf_counter()
 
     result = completion.choices[0].message.parsed
     usage = completion.usage
@@ -228,6 +335,14 @@ def analyze(paper_dir: Path, client: OpenAI, model: str = "gpt-4o") -> PaperRevi
         f"completion: {usage.completion_tokens:,} | "
         f"total: {usage.total_tokens:,}"
     )
+    if debug_timing:
+        print("  Timing (debug):")
+        print(f"    build_context.paper_load:  {t1 - t0:.3f}s")
+        print(f"    build_context.review_load: {t2 - t1:.3f}s")
+        print(f"    build_context.total:       {t2 - t0:.3f}s")
+        print(f"    build_user_prompt:         {t3 - t2:.3f}s")
+        print(f"    model_call.total:          {t5 - t4:.3f}s")
+        print(f"    analyze.total:             {t5 - t0:.3f}s")
     return result
 
 
@@ -235,16 +350,22 @@ def analyze(paper_dir: Path, client: OpenAI, model: str = "gpt-4o") -> PaperRevi
 # Runner
 # ---------------------------------------------------------------------------
 
-def run_one(paper_dir: Path, client: OpenAI, model: str, overwrite: bool = False) -> None:
+def run_one(
+    paper_dir: Path,
+    client: OpenAI,
+    model: str,
+    overwrite: bool = False,
+    debug_timing: bool = False,
+) -> None:
     print(f"\n{'='*60}")
     print(f"Analysing: {paper_dir.name}")
     print(f"{'='*60}")
-    output_path = paper_dir / "review_analysis_2.json"
+    output_path = paper_dir / "review_analysis_3.json"
     if output_path.exists() and not overwrite:
         print(f"  Skipping — already done. Use --overwrite to re-run.")
         return
     try:
-        result = analyze(paper_dir, client, model)
+        result = analyze(paper_dir, client, model, debug_timing=debug_timing)
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(result.model_dump_json(indent=2))
         print(f"  -> saved {output_path}  ({len(result.review_points)} review points)")
@@ -287,6 +408,13 @@ def main() -> None:
         action="store_true",
         help="Re-run and overwrite existing review_analysis.json files.",
     )
+    parser.add_argument(
+        "--debug-timing",
+        action="store_true",
+        help=(
+            "Print per-step timing for analysis, including context building and model call."
+        ),
+    )
     args = parser.parse_args()
 
     api_key = os.getenv("OPENAI_API_KEY")
@@ -302,7 +430,13 @@ def main() -> None:
         paper_dir = root / args.paper
         if not paper_dir.is_dir():
             sys.exit(f"Error: directory not found: {paper_dir}")
-        run_one(paper_dir, client, args.model, overwrite=args.overwrite)
+        run_one(
+            paper_dir,
+            client,
+            args.model,
+            overwrite=args.overwrite,
+            debug_timing=args.debug_timing,
+        )
     else:
         paper_dirs = sorted(
             d for d in root.iterdir()
@@ -313,7 +447,13 @@ def main() -> None:
         total = len(paper_dirs)
         for i, paper_dir in enumerate(paper_dirs, 1):
             print(f"\n[{i}/{total}]", end="")
-            run_one(paper_dir, client, args.model, overwrite=args.overwrite)
+            run_one(
+                paper_dir,
+                client,
+                args.model,
+                overwrite=args.overwrite,
+                debug_timing=args.debug_timing,
+            )
 
 
 if __name__ == "__main__":
